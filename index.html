@@ -361,6 +361,8 @@ input.inl{width:82px;min-height:40px}
           <label><input type="radio" name="hs" value="esp"> Específicas</label>
           <input type="text" data-k="sE" placeholder="Ej.: 1-3, 7, 10-12" aria-label="Hojas específicas">
         </div>
+        <label class="chk"><input type="checkbox" data-k="stampRanges"> Respetar también las hojas configuradas en cada sello</label>
+        <p class="hint">Si esta casilla está desmarcada, todos los sellos marcados se aplican a las hojas elegidas arriba.</p>
         <p class="hint warn" id="hsErr" hidden></p>
         <div id="dinBox">
           <label class="f" style="margin-top:14px">Lugar preferido<select data-k="zona"><option value="any">Automático: abajo → derecha → izquierda → arriba</option><option value="br">Abajo a la derecha</option><option value="bl">Abajo a la izquierda</option><option value="tr">Arriba a la derecha</option><option value="tl">Arriba a la izquierda</option></select></label>
@@ -376,7 +378,7 @@ input.inl{width:82px;min-height:40px}
               <p class="hint">Se mide desde el borde del papel. Por ejemplo, 5 mm son medio centímetro.</p>
             </li>
           </ul>
-          <p class="hint">En cada hoja se busca el espacio en blanco más cercano al lugar preferido, sin tapar texto, fotos, el folio ni los otros sellos. «Analizar» te marca las hojas que conviene revisar; si alguno no te convence, arrástralo.</p>
+          <p class="hint">La búsqueda prioriza las zonas sin texto y puede usar celdas vacías de una tabla. Si no encuentra un lugar despejado, te marca la hoja para revisar. «Analizar» te marca las hojas que conviene revisar; si alguno no te convence, arrástralo.</p>
         </div>
         <div id="estBox" hidden>
           <p class="hint">Cada sello va en el mismo lugar en todas las hojas. Elige la esquina y la distancia al borde, o arrástralo en la vista previa.</p>
@@ -532,7 +534,7 @@ function permitido(hojas){return !PLAN.cobro||hojas<=PLAN.hojasGratis||licenciaV
 function pedirPro(){dialog('Plan Pro',PLAN.mensajePro)}
 
 /* ---------- estado ---------- */
-const DEF={fol:true,a:1,b:0,ini:1,dig:6,pre:'',ord:'asc',cor:'tr',mh:10,mv:10,fs:11,rot:0,sm:'din',hs:'todas',sD:1,sH:0,sE:'',zona:'any',fr:false,frMm:25,bMm:5};
+const DEF={fol:true,a:1,b:0,ini:1,dig:6,pre:'',ord:'asc',cor:'tr',mh:10,mv:10,fs:11,rot:0,sm:'din',hs:'todas',stampRanges:false,sD:1,sH:0,sE:'',zona:'any',fr:false,frMm:25,bMm:5};
 let cfg={...DEF};
 try{Object.assign(cfg,JSON.parse(localStorage.getItem('na.cfg')||'{}'))}catch(e){}
 let stamps=[],use=[];
@@ -841,26 +843,48 @@ function sealSet(){
 }
 const spCache=new Map();
 function stampOnPage(st,i){const t=(st.pages||'').trim();if(!t)return true;const k=t+'|'+pages.length;let set=spCache.get(k);if(set===undefined){try{set=rangePages(parseRanges(t,pages.length))}catch(e){set=null}spCache.set(k,set)}return !set||set.has(i+1)}
-function stampsFor(i){return usedStamps().filter(st=>stampOnPage(st,i)&&!(skip[i]&&skip[i].has(st.id)))}
+function stampsFor(i){return usedStamps().filter(st=>(!cfg.stampRanges||stampOnPage(st,i))&&!(skip[i]&&skip[i].has(st.id)))}
 function sealPage(i){if(!sealing()||!usedStamps().length)return false;const v=sealSet();if(v.all)return true;if(v.set)return v.set.has(i+1);return i+1>=v.lo&&i+1<=v.hi}
 
 /* ---------- búsqueda de espacio libre ---------- */
-const INKSC=0.25;
+const INKSC=0.4;
 function ensureInk(i){
   if(inkMap[i])return Promise.resolve(inkMap[i]);if(inkJobs[i])return inkJobs[i];
   return inkJobs[i]=(async()=>{const pg=await doc.getPage(i+1),vp=pg.getViewport({scale:INKSC}),c=document.createElement('canvas');c.width=Math.ceil(vp.width);c.height=Math.ceil(vp.height);
     const x=c.getContext('2d',{willReadFrequently:true});x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);await pg.render({canvasContext:x,viewport:vp}).promise;
-    const d=x.getImageData(0,0,c.width,c.height).data,m=new Uint8Array(c.width*c.height);for(let k=0,j=0;k<m.length;k++,j+=4)m[k]=(.3*d[j]+.59*d[j+1]+.11*d[j+2])<240?1:0;
-    pg.cleanup();c.width=c.height=0;return inkMap[i]={w:m.length/Math.ceil(vp.height),h:Math.ceil(vp.height),m}})();
+    const {width:w,height:h}=c,d=x.getImageData(0,0,w,h).data,ink=new Uint8Array(w*h);
+    for(let k=0,j=0;k<ink.length;k++,j+=4)ink[k]=(.3*d[j]+.59*d[j+1]+.11*d[j+2])<175?1:0;
+    const lines=new Uint8Array(ink.length),minRun=Math.ceil(36*INKSC);
+    // Remove long, thin table rules while keeping thicker nearby ink.
+    for(const [count,length,step,offset] of [[h,w,1,w],[w,h,w,1]]){
+      for(let line=0;line<count;line++){
+        const origin=line*offset;
+        for(let start=0;start<length;){
+          if(!ink[origin+start*step]){start++;continue}
+          let end=start+1;
+          while(end<length&&ink[origin+end*step])end++;
+          if(end-start>=minRun){
+            for(let pos=start;pos<end;pos++){
+              const at=origin+pos*step;
+              const cross=(n)=>n>=0&&n<count&&ink[n*offset+pos*step];
+              if(!((cross(line-1)&&cross(line+1))||cross(line-2)||cross(line+2)))lines[at]=1;
+            }
+          }
+          start=end;
+        }
+      }
+    }
+    const m=ink.map((value,index)=>value&&!lines[index]?1:0);
+    pg.cleanup();c.width=c.height=0;return inkMap[i]={w,h,m}})();
 }
 const pcache=new Map();
 function placeAll(i){
-  if(!sealPage(i))return [];const L=stampsFor(i),P=pages[i],Wm=P.w/MM,Hm=P.h/MM,cl=(v,a,b)=>Math.max(a,Math.min(b,v));
+  if(!sealPage(i))return [];const L=stampsFor(i);if(!L.length)return [];const P=pages[i],Wm=P.w/MM,Hm=P.h/MM,cl=(v,a,b)=>Math.max(a,Math.min(b,v));
   if(cfg.sm==='est')return L.map(s=>{const e=s.est,x=e.cor[1]==='r'?Wm-e.mh-s.w:e.mh,y=e.cor[0]==='b'?Hm-e.mv-s.h:e.mv;return {s,x:cl(x,0,Math.max(0,Wm-s.w)),y:cl(y,0,Math.max(0,Hm-s.h)),f:0,est:true}});
   const bm=inkMap[i];if(!bm)return null;
   const fb=folioBox(i),key=[i,cfg.zona,cfg.fr,cfg.frMm,cfg.bMm,fb&&fb.bb.map(v=>v|0).join(),L.map(s=>s.id+s.w+'x'+s.h).join(),JSON.stringify(manual[i]||{})].join('|');
   if(pcache.has(key))return pcache.get(key);
-  const W=bm.w,H=bm.h,s=bm.w/P.w,k=s*MM,m=bm.m.slice();
+  const W=bm.w,H=bm.h,k=INKSC*MM,m=bm.m.slice();
   const excl=(x,y,w,h)=>{const x0=Math.max(0,Math.floor(x*k)),y0=Math.max(0,Math.floor(y*k)),x1=Math.min(W,Math.ceil((x+w)*k)),y1=Math.min(H,Math.ceil((y+h)*k));for(let yy=y0;yy<y1;yy++)m.fill(1,yy*W+x0,yy*W+x1)};
   if(fb){const p=3;excl(fb.bb[0]/MM-p,fb.bb[1]/MM-p,(fb.bb[2]-fb.bb[0])/MM+2*p,(fb.bb[3]-fb.bb[1])/MM+2*p)}
   if(cfg.fr&&cfg.frMm>0)excl(0,0,cfg.frMm,Hm);
@@ -878,19 +902,23 @@ function placeAll(i){
       const maxY=Math.min(H-sh,Math.floor(Math.max(0,Hm-st.h)*k));
       const x0=Math.min(bg,maxX),y0=Math.min(bg,maxY),x1=Math.max(x0,maxX-bg),y1=Math.max(y0,maxY-bg);
       const tx=cfg.zona==='any'?null:(cfg.zona[1]==='r'?x1:x0),ty=cfg.zona==='any'?null:(cfg.zona[0]==='b'?y1:y0),A=sw*sh;
+      const stampOverlap=(x,y)=>{
+        const px=x/k,py=y/k;
+        let overlap=0;
+        for(const p of reserved){
+          const w=Math.min(px+st.w,p.x+p.s.w)-Math.max(px,p.x);
+          const h=Math.min(py+st.h,p.y+p.s.h)-Math.max(py,p.y);
+          if(w>0&&h>0)overlap+=w*h;
+        }
+        return overlap;
+      };
       const scan=(left,top,right,bottom,allowOverlap=false)=>{
         let best=null;
         for(let y=top;;y=Math.min(y+1,bottom)){
           for(let x=left;;x=Math.min(x+1,right)){
-            const px=x/k,py=y/k;
-            let overlap=0;
-            for(const p of reserved){
-              const w=Math.min(px+st.w,p.x+p.s.w)-Math.max(px,p.x);
-              const h=Math.min(py+st.h,p.y+p.s.h)-Math.max(py,p.y);
-              if(w>0&&h>0)overlap+=w*h;
-            }
+            const overlap=stampOverlap(x,y);
             if(!overlap||allowOverlap){
-              const c=I[(y+sh)*(W+1)+x+sw]-I[y*(W+1)+x+sw]-I[(y+sh)*(W+1)+x]+I[y*(W+1)+x],f=c/A,sc=f+(tx===null?0:.05*Math.hypot(x-tx,y-ty)/diag);
+              const c=I[(y+sh)*(W+1)+x+sw]-I[y*(W+1)+x+sw]-I[(y+sh)*(W+1)+x]+I[y*(W+1)+x],f=c/A,sc=(c?1+f:0)+(tx===null?0:.001*Math.hypot(x-tx,y-ty)/diag);
               if(!best||overlap<best.overlap||(overlap===best.overlap&&sc<best.sc))best={sc,f,x,y,overlap};
             }
             if(x===right)break;
@@ -901,10 +929,11 @@ function placeAll(i){
       };
       // Automático: primero un espacio libre abajo; si no hay, a la derecha, luego a la izquierda y al final arriba.
       const scanAuto=()=>{
-        const q=Math.max(1,Math.round(2*k)),FREE=.01;let best=null,bestKey=null;
+        const q=Math.max(1,Math.round(2*k));let best=null,bestKey=null;
         for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
+          if(stampOverlap(x,y))continue;
           const c=I[(y+sh)*(W+1)+x+sw]-I[y*(W+1)+x+sw]-I[(y+sh)*(W+1)+x]+I[y*(W+1)+x],f=c/A,cx=(x+sw/2)/W,cy=(y+sh/2)/H;
-          const z=cy>=.6?0:cx>=.6?1:cx<=.4?2:cy<=.4?3:4,free=f<=FREE;
+          const z=cy>=.6?0:cx>=.6?1:cx<=.4?2:cy<=.4?3:4,free=c===0;
           const p1=z===0?-Math.floor(y/q):z===1?-Math.floor(x/q):z===2?Math.floor(x/q):z===3?Math.floor(y/q):0;
           const p2=z===0?-x:z===3?-x:-y;
           const key=free?[0,z,p1,p2]:[1,f,z,p1];
@@ -981,7 +1010,7 @@ function drawOverlay(c,i,k){
   const pl=placeAll(i);if(pl===null){ensureInk(i).then(()=>redrawPage(i));return}
   if(cfg.sm==='din'&&cfg.fr&&cfg.frMm>0&&pl.length){x.fillStyle='rgba(255,183,77,.13)';x.fillRect(0,0,cfg.frMm*MM*k,c.height)}
   for(const p of pl){const s=p.s;x.drawImage(stampCanvas(s),p.x*MM*k,p.y*MM*k,s.w*MM*k,s.h*MM*k);
-    if(p.man||p.f>0.04){x.setLineDash([6,4]);x.lineWidth=Math.max(1,k*.8);x.strokeStyle=p.man?'#0d5bd7':'#e53935';x.strokeRect(p.x*MM*k,p.y*MM*k,s.w*MM*k,s.h*MM*k);x.setLineDash([])}
+    if(p.man||p.f>0){x.setLineDash([6,4]);x.lineWidth=Math.max(1,k*.8);x.strokeStyle=p.man?'#0d5bd7':'#e53935';x.strokeRect(p.x*MM*k,p.y*MM*k,s.w*MM*k,s.h*MM*k);x.setLineDash([])}
     if(mode==='one'&&activeStamp===s.id){
       x.save();x.strokeStyle='#0d47a1';x.lineWidth=Math.max(2,k*2);
       x.strokeRect(p.x*MM*k,p.y*MM*k,s.w*MM*k,s.h*MM*k);x.restore();
@@ -1018,8 +1047,8 @@ function note(){
     }
     n.append(links);
   }
-  if(!pl.length&&sealing())sp.textContent=usedStamps().length?'Esta hoja no se sella.':'Sin sellos marcados.';
-  else if(pl.some(p=>p.f>0.04&&!p.man)){sp.className='warn';sp.textContent='Un sello toca contenido en esta hoja: arrástralo o achícalo.'}
+  if(!pl.length&&sealing())sp.textContent=usedStamps().length?(sealPage(i)?'Los filtros por sello o las exclusiones manuales dejaron esta hoja sin sellos.':'Esta hoja está fuera de las hojas elegidas para sellar.'):'Sin sellos marcados.';
+  else if(pl.some(p=>p.f>0&&!p.man)){sp.className='warn';sp.textContent='Un sello toca contenido en esta hoja: arrástralo o achícalo.'}
   else if(pl.some((a,j)=>pl.some((b,q)=>q>j&&a.x<b.x+b.s.w&&b.x<a.x+a.s.w&&a.y<b.y+b.s.h&&b.y<a.y+a.s.h))){sp.className='warn';sp.textContent='Dos sellos se superponen: cambia su posición o arrastra uno.'}
   else sp.textContent=cfg.sm==='est'?'Arrastra un sello para cambiar su posición en todas las hojas.':'Arrastra un sello para moverlo solo en esta hoja.';
   if(pl.length||sealing())n.append(sp);
@@ -1055,9 +1084,9 @@ function status(t){$('#status').textContent=t}
 function prog(f){const p=$('#prog');p.hidden=f===null;if(f!==null)p.firstElementChild.style.width=(f*100).toFixed(1)+'%'}
 const tick=()=>new Promise(r=>setTimeout(r,0));
 async function analyzeAll(to=1){
-  const tg=cfg.sm==='din'?pages.map((_,i)=>i).filter(sealPage):[];
+  const tg=cfg.sm==='din'?pages.map((_,i)=>i).filter(i=>sealPage(i)&&stampsFor(i).length):[];
   for(let k=0;k<tg.length;k++){await ensureInk(tg[k]);if(k%3===0){status(`Buscando espacio libre… hoja ${k+1} de ${tg.length}`);prog(to*k/tg.length);await tick()}}
-  flagged=tg.filter(i=>(placeAll(i)||[]).some(p=>p.f>0.04&&!p.man));showReview();return tg.length;
+  flagged=tg.filter(i=>(placeAll(i)||[]).some(p=>p.f>0&&!p.man));showReview();return tg.length;
 }
 function showReview(){
   const r=$('#review');r.textContent='';if(!flagged||!pages.length){r.hidden=true;return}r.hidden=false;

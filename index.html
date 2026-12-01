@@ -888,6 +888,11 @@ function placeAll(i){
   const excl=(x,y,w,h)=>{const x0=Math.max(0,Math.floor(x*k)),y0=Math.max(0,Math.floor(y*k)),x1=Math.min(W,Math.ceil((x+w)*k)),y1=Math.min(H,Math.ceil((y+h)*k));for(let yy=y0;yy<y1;yy++)m.fill(1,yy*W+x0,yy*W+x1)};
   if(fb){const p=3;excl(fb.bb[0]/MM-p,fb.bb[1]/MM-p,(fb.bb[2]-fb.bb[0])/MM+2*p,(fb.bb[3]-fb.bb[1])/MM+2*p)}
   if(cfg.fr&&cfg.frMm>0)excl(0,0,cfg.frMm,Hm);
+  const footerTop=Math.floor(H*.92),bodyGap=Math.ceil(5*k);
+  let bodyBottom=0;
+  for(let y=footerTop-1;y>=0;y--){
+    if(bm.m.subarray(y*W,(y+1)*W).some(Boolean)){bodyBottom=y+1;break}
+  }
   const out=[],I=new Int32Array((W+1)*(H+1)),diag=Math.hypot(W,H);
   const reserved=L.filter(st=>manual[i]?.[st.id]).map(st=>({s:st,...manual[i][st.id]}));
   const reserve=p=>excl(p.x-2,p.y-2,p.s.w+4,p.s.h+4);
@@ -927,18 +932,30 @@ function placeAll(i){
         }
         return best;
       };
-      // Automático: primero un espacio libre abajo; si no hay, a la derecha, luego a la izquierda y al final arriba.
       const scanAuto=()=>{
-        const q=Math.max(1,Math.round(2*k));let best=null,bestKey=null;
+        const q=Math.max(1,Math.round(2*k));
+        const targetX=Math.min(x1,Math.max(x0,maxX-Math.round(10*k)));
+        let best=null,bestKey=null;
         for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
           if(stampOverlap(x,y))continue;
-          const c=I[(y+sh)*(W+1)+x+sw]-I[y*(W+1)+x+sw]-I[(y+sh)*(W+1)+x]+I[y*(W+1)+x],f=c/A,cx=(x+sw/2)/W,cy=(y+sh/2)/H;
-          const z=cy>=.6?0:cx>=.6?1:cx<=.4?2:cy<=.4?3:4,free=c===0;
-          const p1=z===0?-Math.floor(y/q):z===1?-Math.floor(x/q):z===2?Math.floor(x/q):z===3?Math.floor(y/q):0;
-          const p2=z===0?-x:z===3?-x:-y;
-          const key=free?[0,z,p1,p2]:[1,f,z,p1];
-          let better=!bestKey;if(!better)for(let j=0;j<4;j++){if(key[j]!==bestKey[j]){better=key[j]<bestKey[j];break}}
-          if(better){bestKey=key;best={sc:0,f,x,y,overlap:0}}
+          const c=I[(y+sh)*(W+1)+x+sw]-I[y*(W+1)+x+sw]-I[(y+sh)*(W+1)+x]+I[y*(W+1)+x],f=c/A;
+          const cx=(x+sw/2)/W,cy=(y+sh/2)/H;
+          const belowBody=y>=bodyBottom+bodyGap&&y+sh+bodyGap<=footerTop;
+          const zone=cy>=.6?0:cx>=.6?1:cx<=.4?2:cy<=.4?3:4;
+          const edge=zone===0?-Math.floor(y/q):zone===1?-Math.floor(x/q):zone===2?Math.floor(x/q):zone===3?Math.floor(y/q):0;
+          const key=[
+            c?1:0,f,
+            y+sh+bodyGap>footerTop?1:0,
+            belowBody?0:1,
+            belowBody?Math.floor((y-bodyBottom)/q):zone,
+            belowBody?Math.abs(x-targetX):edge,
+            belowBody?y:-x
+          ];
+          let better=!bestKey;
+          if(bestKey)for(let j=0;j<key.length;j++){
+            if(key[j]!==bestKey[j]){better=key[j]<bestKey[j];break}
+          }
+          if(better){bestKey=key;best={f,x,y,overlap:0}}
         }
         return best;
       };
@@ -1028,7 +1045,7 @@ function note(){
   const placements=placeAll(i),pl=placements||[],sp=document.createElement('span');
   if(placements===null){sp.textContent='Buscando espacio para los sellos…';n.append(sp);return}
   if(pl.length){
-    const count=document.createElement('b');count.textContent=`${pl.length} de ${usedStamps().filter(st=>stampOnPage(st,i)).length} sellos colocados`;n.append(count);
+    const count=document.createElement('b');count.textContent=`${pl.length} de ${stampsFor(i).length} sellos colocados`;n.append(count);
     const links=document.createElement('div');links.className='stamp-links';
     for(const [index,p] of pl.entries()){
       const button=document.createElement('button');button.className='btn sm';
